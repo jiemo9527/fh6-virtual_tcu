@@ -39,6 +39,24 @@ class TCULogic:
     # Engine fields can be transient during car/load transitions. A changed
     # signature must remain stable before it replaces the active profile key.
     TUNE_SIGNATURE_STABLE_FRAMES = 20
+    # Upper bound on how long an unacknowledged upshift may keep extending
+    # its pending lock while the game reports a shift in progress.
+    PENDING_MAX_WAIT_S = 1.6
+    # Landing recovery (upshift hold + recovery downshift) is for a real
+    # jump. A brief unload shorter than this carries no meaningful
+    # wheel-speed / RPM disturbance and must not cost an upshift hold.
+    LANDING_MIN_FLIGHT_S = 0.20
+    LANDING_UPSHIFT_HOLD_S = 0.80
+    # Transient holds (crest unload, yaw correction, landing) may delay a due
+    # upshift, but only this long in total per gear: past it the engine has
+    # been sitting on the limiter and the hold is no longer protecting
+    # anything. Applies only while RPM agrees with road speed (driveline
+    # coupled), so a genuinely free-spinning wheel is never upshifted on.
+    TRANSIENT_UPSHIFT_DEFER_MAX_S = 0.35
+    # A due condition that lapses for longer than this starts a new episode.
+    UPSHIFT_DUE_GAP_S = 0.25
+    # |rpm / (ratio * speed) - 1| below this = wheels track road speed.
+    COUPLED_RPM_TOLERANCE = 0.06
 
     def __init__(
         self,
@@ -94,6 +112,14 @@ class TCULogic:
         self._landing_recovery_until = 0.0
         self._airtime_state = "GROUND"
         self._last_brake_time = 0.0
+        # Post-landing upshift hold. Kept separate from _no_upshift_until so
+        # it can be released as soon as RPM agrees with road speed again
+        # instead of stacking on top of the anti-hunting cooldowns.
+        self._landing_upshift_hold_until = 0.0
+        # Bounded deferral of a due upshift under transient holds.
+        self._upshift_due_since = 0.0
+        self._upshift_due_last = 0.0
+        self._upshift_due_gear = -1
         self._last_hard_brake_time = 0.0
         self._last_downshift_time = 0.0
         self._last_upshift_time = 0.0
@@ -102,6 +128,7 @@ class TCULogic:
         self._we_shifted = False
         self._pending_upshift_from: int | None = None
         self._pending_upshift_until = 0.0
+        self._pending_upshift_sent_at = 0.0
         self._upshift_cap_by_key: dict[tuple, int] = {}
         self._upshift_cap_set_at: dict[tuple, float] = {}
         self._upshift_fail_count: dict[tuple, int] = {}
@@ -249,10 +276,19 @@ class TCULogic:
         """
         if self._pending_upshift_from is None:
             return
-        if td.is_shifting or td.gear > 10:
+        mid_shift = td.is_shifting or td.gear > 10
+        if mid_shift and now - self._pending_upshift_sent_at < self.PENDING_MAX_WAIT_S:
             if now >= self._pending_upshift_until:
                 self._pending_upshift_until = now + 0.35
                 self._no_upshift_until = max(self._no_upshift_until, self._pending_upshift_until)
+            return
+        if mid_shift:
+            # The extension above is bounded: a game that keeps reporting
+            # "shifting" without ever settling in a gear must not hold the
+            # pending lock (and with it every upshift) indefinitely.
+            self._pending_upshift_from = None
+            self._pending_upshift_until = 0.0
+            self._we_shifted = False
             return
         if 1 <= td.gear <= 10 and td.gear > self._pending_upshift_from:
             self._pending_upshift_from = None
@@ -614,6 +650,12 @@ class TCULogic:
             self._lock_until = 0.0
             self._no_predictive_until = 0.0
             self._landing_recovery_until = 0.0
+            self._landing_upshift_hold_until = 0.0
+            self._reset_upshift_due()
+            # Detector state from before the pause (e.g. a flight that never
+            # saw its landing) must not survive into the resumed session.
+            self._airtime = AirtimeDetector()
+            self._yaw_transient = YawTransientDetector()
             self._airtime_state = "GROUND"
             self._reverse_lock_until = 0.0
             self._launch_armed = False
@@ -734,16 +776,20 @@ class TCULogic:
             air = self._airtime.update(td, now)
             if air.airborne_started:
                 self._airtime_state = "AIRBORNE"
-            if air.just_landed and self._config.get("feat_landing_recovery"):
+            real_flight = air.just_landed and air.flight_s >= self.LANDING_MIN_FLIGHT_S
+            if real_flight and self._config.get("feat_landing_recovery"):
                 self._airtime_state = "LANDING"
                 self._landing_recovery_until = now + 0.90
                 # Clear downshift holds so we can pull a recovery gear at once,
                 # but briefly suppress upshifts: the landing RPM/wheel-speed
                 # spike must not read as "time to go up". Over-rev stays guarded
-                # inside _shift_down.
+                # inside _shift_down. The upshift hold is a *transient* hold
+                # (see _transient_upshift_override): it is not folded into
+                # _no_upshift_until, so back-to-back landings cannot stack it
+                # into an open-ended limiter stall.
                 self._no_downshift_until = 0.0
                 self._no_predictive_until = 0.0
-                self._no_upshift_until = max(self._no_upshift_until, now + 0.80)
+                self._landing_upshift_hold_until = now + self.LANDING_UPSHIFT_HOLD_S
             elif not air.airborne and self._landing_recovery_until <= now:
                 self._airtime_state = "GROUND"
         if self._config.get("feat_transient_lock"):
@@ -836,6 +882,11 @@ class TCULogic:
         ):
             self._tcu_state = "AIRBORNE" if self._airtime.is_airborne else "UNWEIGHTED"
             self._tcu_state_sub = "holding decisions"
+            # True flight stays a hard hold — it ends by itself on touchdown.
+            # A suspension-light crest is a soft hold: a due upshift may only
+            # be postponed for a bounded time while the driveline is coupled.
+            if not self._airtime.is_airborne:
+                self._transient_upshift_override(td, now, current_mode)
             return
 
         min_sensible_speed = self._min_sensible_speed_for_gear(td)
@@ -927,6 +978,7 @@ class TCULogic:
         self._lock_until = now + (lock_ms / 1000.0)
         self._pending_upshift_from = td.gear
         self._pending_upshift_until = now + Cfg.UPSHIFT_PENDING_TIMEOUT_S
+        self._pending_upshift_sent_at = now
         self._no_upshift_until = max(
             self._no_upshift_until, self._lock_until, self._pending_upshift_until
         )
@@ -1639,6 +1691,8 @@ class TCULogic:
         target_pct = self._effective_upshift_pct(td, offset)
         if td.rpm_pct < target_pct:
             return False
+        if self._landing_hold_blocks_upshift(td, now):
+            return True
         return self._shift_up(td, 300, "UPSHIFT", "in band", downshift_lock_s=downshift_lock_s)
 
     def _should_engine_brake(self, td: Telemetry) -> bool:
@@ -1790,6 +1844,124 @@ class TCULogic:
         if self._config.get("feat_transient_lock") and self._yaw_transient.is_blocking:
             return "CORRECTING"
         return None
+
+    # ------------------------------------------------------------------
+    # Transient upshift holds
+    #
+    # Crest unload (UNWEIGHTED), chassis correction (CORRECTING) and the
+    # post-landing window all exist because wheel-derived RPM can briefly
+    # disagree with road speed. They are *transient* by definition: delaying
+    # a due upshift through one is fine, but they can chain back to back
+    # over rolling terrain (crest -> unload -> landing -> crest ...). Each
+    # hold on its own was bounded, yet the chain was not, and the engine sat
+    # on the fuel cut for up to a second per undulation. The deferral below
+    # is tracked per gear across all transient holds, so the total delay is
+    # bounded no matter how the holds are sequenced. It only releases while
+    # RPM still matches road speed for the learned ratio — the exact
+    # condition the holds are protecting — so a spinning or airborne driven
+    # wheel is never upshifted on.
+    # ------------------------------------------------------------------
+
+    def _reset_upshift_due(self) -> None:
+        self._upshift_due_since = 0.0
+        self._upshift_due_last = 0.0
+        self._upshift_due_gear = -1
+
+    def _driveline_coupled(self, td: Telemetry) -> bool:
+        """Whether engine RPM agrees with road speed for the learned ratio."""
+        ratio = self._calibrator.get_ratios(td.car_key).get(td.gear)
+        if not ratio or td.speed_kmh <= Cfg.MIN_SPEED_KMH or td.current_rpm <= 0:
+            return False
+        expected = ratio * td.speed_kmh
+        return abs(td.current_rpm / expected - 1.0) <= self.COUPLED_RPM_TOLERANCE
+
+    def _transient_hold_expired(self, td: Telemetry, now: float) -> bool:
+        """Account one frame of a due-but-held upshift; True once the bounded
+        deferral budget for this gear is used up and the driveline is coupled.
+
+        Call only when the upshift would otherwise fire this frame."""
+        lapsed = now - self._upshift_due_last > self.UPSHIFT_DUE_GAP_S
+        if td.gear != self._upshift_due_gear or lapsed:
+            self._upshift_due_since = now
+            self._upshift_due_gear = td.gear
+        self._upshift_due_last = now
+        if now - self._upshift_due_since < self.TRANSIENT_UPSHIFT_DEFER_MAX_S:
+            return False
+        return self._driveline_coupled(td)
+
+    def _is_cornering(self, td: Telemetry) -> bool:
+        thr = self._config.get("cornering_yaw", 22) / 100.0
+        return bool(self._config.get("feat_cornering_lock")) and abs(td.ang_vel_z) > thr
+
+    def _race_upshift_offset(self) -> float:
+        cruise_quiet = self._config.get("feat_drive_style") and self._drive_style.regime == "CRUISE"
+        return 0.0 if cruise_quiet else 0.03
+
+    def _comfort_sporty(self) -> bool:
+        return bool(self._config.get("feat_drive_style")) and self._drive_style.regime in (
+            "ADAPTIVE",
+            "SPORT",
+        )
+
+    def _comfort_upshift_pct(self, throttle: float, sporty: bool) -> float:
+        prefix = "dynamic" if sporty else "comfort"
+        return self._curve(
+            throttle,
+            self._config.get(f"{prefix}_up_idle", 42 if sporty else 40) / 100,
+            self._config.get(f"{prefix}_up_mid", 58) / 100,
+            self._config.get(f"{prefix}_up_wot", 82) / 100,
+        )
+
+    def _mode_upshift_due(self, td: Telemetry, now: float, mode: Mode) -> bool:
+        """Whether *mode*'s regular upshift rule would fire on this frame,
+        ignoring only the transient holds themselves."""
+        if td.gear < 1 or td.gear >= 10 or td.is_shifting:
+            return False
+        if now < self._no_upshift_until:
+            return False
+        if td.brake > 0.05 or td.speed_kmh <= Cfg.MIN_SPEED_KMH:
+            return False
+        if self._is_cornering(td):
+            return False
+        if mode == Mode.RACE:
+            min_thr, target = 0.05, self._effective_upshift_pct(td, self._race_upshift_offset())
+        elif mode == Mode.OFFROAD:
+            min_thr, target = 0.20, self._effective_upshift_pct(td, 0.07)
+        elif mode == Mode.COMFORT:
+            min_thr = 0.20
+            target = self._comfort_upshift_pct(td.throttle, self._comfort_sporty())
+        elif mode == Mode.DRIFT:
+            min_thr, target = 0.0, self._config.get("drift_up", 92) / 100
+        else:
+            return False
+        if td.throttle < min_thr or td.rpm_pct < target:
+            return False
+        return not self._turbo_lag_block_upshift(td)
+
+    def _transient_upshift_override(self, td: Telemetry, now: float, mode: Mode) -> bool:
+        """Inside a transient hold: fire the mode's due upshift once the
+        bounded deferral has expired. Returns True if an upshift was sent."""
+        if not self._mode_upshift_due(td, now, mode):
+            return False
+        if not self._transient_hold_expired(td, now):
+            return False
+        self._cornering_locked = False
+        return self._shift_up(td, 300, "UPSHIFT", "transient hold expired", downshift_lock_s=0.5)
+
+    def _landing_hold_blocks_upshift(self, td: Telemetry, now: float) -> bool:
+        """Post-landing upshift hold, consulted only when an upshift is due.
+
+        Shares the bounded deferral budget with the other transient holds,
+        so a landing that follows a crest that followed a correction cannot
+        extend the wait beyond TRANSIENT_UPSHIFT_DEFER_MAX_S."""
+        if now >= self._landing_upshift_hold_until:
+            return False
+        if self._transient_hold_expired(td, now):
+            self._landing_upshift_hold_until = 0.0
+            return False
+        self._tcu_state = "LANDING"
+        self._tcu_state_sub = "upshift held"
+        return True
 
     def _target_gear_for_braking(
         self, td: Telemetry, speed_override: float | None = None
@@ -2017,10 +2189,7 @@ class TCULogic:
 
     def _mode_comfort(self, td: Telemetry, now: float):
         thr = td.throttle
-        sporty = self._config.get("feat_drive_style") and self._drive_style.regime in (
-            "ADAPTIVE",
-            "SPORT",
-        )
+        sporty = self._comfort_sporty()
         brake_thr = self._config.get("brake_thr", 35) / 100 * (0.9 if sporty else 1.0)
         kd_pedal = self._config.get("kickdown_pedal", 78) / 100
         kd_rpm = self._config.get("kickdown_rpm", 50) / 100
@@ -2040,6 +2209,8 @@ class TCULogic:
             if blocker is not None:
                 self._tcu_state = blocker
                 self._tcu_state_sub = "adaptive — hold"
+                if blocker != "AIRBORNE":
+                    self._transient_upshift_override(td, now, Mode.COMFORT)
                 return
 
         brake_spd = 30.0 if sporty else 35.0
@@ -2092,21 +2263,10 @@ class TCULogic:
             and now >= self._no_upshift_until
             and not self._turbo_lag_block_upshift(td)
         ):
-            if sporty:
-                up_pct = self._curve(
-                    thr,
-                    self._config.get("dynamic_up_idle", 42) / 100,
-                    self._config.get("dynamic_up_mid", 58) / 100,
-                    self._config.get("dynamic_up_wot", 82) / 100,
-                )
-            else:
-                up_pct = self._curve(
-                    thr,
-                    self._config.get("comfort_up_idle", 40) / 100,
-                    self._config.get("comfort_up_mid", 58) / 100,
-                    self._config.get("comfort_up_wot", 82) / 100,
-                )
+            up_pct = self._comfort_upshift_pct(thr, sporty)
             if td.rpm_pct >= up_pct:
+                if self._landing_hold_blocks_upshift(td, now):
+                    return
                 self._shift_up(td, 350, "UPSHIFT", "cruise" if sporty else "accelerating")
                 return
 
@@ -2155,6 +2315,8 @@ class TCULogic:
         if blocker is not None:
             self._tcu_state = blocker
             self._tcu_state_sub = "holding decisions"
+            if blocker != "AIRBORNE":
+                self._transient_upshift_override(td, now, Mode.RACE)
             return
 
         if self._landing_recovery_until > now:
@@ -2191,8 +2353,8 @@ class TCULogic:
         if self._track_out_of_band_kickdown(td, now, climb_only=True):
             return
 
-        cruise_quiet = self._config.get("feat_drive_style") and self._drive_style.regime == "CRUISE"
-        up_offset = 0.0 if cruise_quiet else 0.03
+        up_offset = self._race_upshift_offset()
+        cruise_quiet = up_offset == 0.0
         if self._track_upshift_in_band(
             td,
             now,
@@ -2239,6 +2401,8 @@ class TCULogic:
         if blocker is not None:
             self._tcu_state = blocker
             self._tcu_state_sub = "offroad — hold"
+            if blocker != "AIRBORNE":
+                self._transient_upshift_override(td, now, Mode.OFFROAD)
             return
 
         if self._landing_recovery_until > now:

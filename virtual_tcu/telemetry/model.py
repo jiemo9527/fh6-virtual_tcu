@@ -52,6 +52,12 @@ class Telemetry:
     combined_slip_fr: float = 0.0
     combined_slip_rl: float = 0.0
     combined_slip_rr: float = 0.0
+    # Normalized suspension travel (0 = fully extended / unloaded,
+    # 1 = fully compressed). A wheel in the air reads ~0.
+    susp_fl: float = 0.0
+    susp_fr: float = 0.0
+    susp_rl: float = 0.0
+    susp_rr: float = 0.0
     is_shifting: bool = False
     # Set by TCULogic — selects the active profile tune slot for this session.
     profile_tune_id: int = 0

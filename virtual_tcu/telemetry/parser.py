@@ -13,6 +13,7 @@ def parse_fh6_packet(data: bytes) -> Telemetry | None:
         ax, ay, az = struct.unpack_from("<fff", data, 20)
         vx, vy, vz = struct.unpack_from("<fff", data, 32)
         avx, avy, avz = struct.unpack_from("<fff", data, 44)
+        susp_fl, susp_fr, susp_rl, susp_rr = struct.unpack_from("<ffff", data, 68)
         speed, power, torque = struct.unpack_from("<fff", data, 256)
         boost = struct.unpack_from("<f", data, 284)[0]
 
@@ -74,5 +75,9 @@ def parse_fh6_packet(data: bytes) -> Telemetry | None:
         combined_slip_fr=combined_slip_fr,
         combined_slip_rl=combined_slip_rl,
         combined_slip_rr=combined_slip_rr,
+        susp_fl=susp_fl,
+        susp_fr=susp_fr,
+        susp_rl=susp_rl,
+        susp_rr=susp_rr,
         is_shifting=is_shifting,
     )
