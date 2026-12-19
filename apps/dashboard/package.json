@@ -1,7 +1,7 @@
 {
   "name": "virtual-tcu-web-ui",
   "type": "module",
-  "version": "13.2.8",
+  "version": "13.2.9-rc.1",
   "private": true,
   "scripts": {
     "dev": "vite",
